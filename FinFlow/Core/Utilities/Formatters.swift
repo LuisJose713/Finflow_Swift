@@ -25,13 +25,6 @@ enum CurrencyFormatter {
         let fetchedAt: TimeInterval
     }
 
-    private struct RemoteExchangeQuote: Decodable {
-        let date: String
-        let base: String
-        let quote: String
-        let rate: Double
-    }
-
     enum ExchangeError: Error, LocalizedError {
         case invalid
         var errorDescription: String? { "No hay una tasa de referencia verificable. Se conserva la moneda anterior." }
@@ -94,22 +87,6 @@ enum CurrencyFormatter {
         if abs(amount) >= 1_000_000 { return String(format: "%@ %.1f M", code, amount / 1_000_000) }
         if abs(amount) >= 1_000 { return String(format: "%@ %.1f K", code, amount / 1_000) }
         return format(value)
-    }
-
-    static func fetchVerifiedQuote(_ code: String) async throws -> ExchangeQuote {
-        guard let url = URL(string: "https://api.frankfurter.dev/v2/rate/cop/" + code.lowercased()) else {
-            throw ExchangeError.invalid
-        }
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard let status = response as? HTTPURLResponse, status.statusCode == 200,
-              let remote = try? JSONDecoder().decode(RemoteExchangeQuote.self, from: data),
-              remote.base.uppercased() == "COP", remote.quote.uppercased() == code,
-              remote.rate.isFinite, remote.rate > 0, remote.rate < 1000,
-              let effectiveDate = ISO8601DateFormatter().date(from: remote.date + "T00:00:00Z"),
-              abs(effectiveDate.timeIntervalSinceNow) < 14 * 86400
-        else { throw ExchangeError.invalid }
-        return ExchangeQuote(code: code, rate: remote.rate, date: remote.date,
-                             fetchedAt: Date().timeIntervalSince1970)
     }
 
     static var accountOwner: Int { UserDefaults.standard.integer(forKey: accountKey) }

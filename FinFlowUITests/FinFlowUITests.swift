@@ -213,11 +213,9 @@ final class FinFlowUITests: XCTestCase {
         let app = launch()
         signIn(app)
         tap(app.tabBars.buttons["Movimientos"])
-        let row = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label BEGINSWITH %@", "Proyecto independiente,")).firstMatch
+        let row = app.buttons["transactions.edit.4"]
         reveal(row, in: app)
-        row.swipeLeft()
-        tap(app.buttons["Editar"])
+        tap(row)
         XCTAssertTrue(app.textFields["Título"].waitForExistence(timeout: 8))
         let category = app.buttons["transaction.category"]
         XCTAssertTrue(category.waitForExistence(timeout: 8))

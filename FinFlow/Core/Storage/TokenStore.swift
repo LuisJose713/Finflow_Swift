@@ -34,6 +34,12 @@ final class TokenStore: @unchecked Sendable {
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
+    func renewalCredentials() -> (token: String?, refresh: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (read("token"), read("refreshToken").flatMap { $0.isEmpty ? nil : $0 })
+    }
+
     @discardableResult
     func saveCredentials(_ response: AuthResponse) -> Bool {
         lock.lock(); defer { lock.unlock() }
