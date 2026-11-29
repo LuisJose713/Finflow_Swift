@@ -17,7 +17,7 @@ final class APIClient: @unchecked Sendable {
     static let shared = APIClient()
     private let session: URLSession
     private init() {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
@@ -35,17 +35,25 @@ final class APIClient: @unchecked Sendable {
     // Fixed HTTPS API origin; arbitrary hosts must never receive bearer credentials.
     let baseURL = "https://finflow-backend-production.up.railway.app"
 
-    func request<T: Decodable>(_ path: String, method: String = "GET", body: Encodable? = nil, query: [String: String] = [:], responseType: T.Type = T.self) async throws -> T {
-        guard var components = URLComponents(string: baseURL + path) else { throw APIError.invalidURL }
+    private let publicAuthPaths: Set<String> = [
+        "/auth/login", "/auth/register", "/auth/refresh", "/auth/logout", "/auth/google/login", "/auth/google/register"
+    ]
+
+    func apiURL(_ path: String, query: [String: String] = [:]) throws -> URL {
+        guard path.hasPrefix("/"), !path.hasPrefix("//"),
+              var components = URLComponents(string: baseURL + path) else { throw APIError.invalidURL }
         if !query.isEmpty { components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) } }
-        guard let url = components.url else { throw APIError.invalidURL }
-        var request = URLRequest(url: url)
+        guard let url = components.url, sameHTTPSOrigin(url, as: URL(string: baseURL)) else { throw APIError.invalidURL }
+        return url
+    }
+
+    func request<T: Decodable>(_ path: String, method: String = "GET", body: Encodable? = nil, query: [String: String] = [:], responseType: T.Type = T.self) async throws -> T {
+        var request = try URLRequest(url: apiURL(path, query: query))
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         applyHeaders(to: &request, hasJSONBody: body != nil)
         if let body { request.httpBody = try JSONEncoder().encode(AnyEncodable(body)) }
-        let (data, response) = try await sendWithRenewal(request)
-        guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+        let (data, http) = try await sendWithRenewal(request)
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 401 {
                 invalidateOnlyTokenUsed(by: request)
@@ -64,14 +72,12 @@ final class APIClient: @unchecked Sendable {
     }
 
     func perform(_ path: String, method: String = "GET", body: Encodable? = nil) async throws {
-        guard let url = URL(string: baseURL + path) else { throw APIError.invalidURL }
-        var request = URLRequest(url: url)
+        var request = try URLRequest(url: apiURL(path))
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         applyHeaders(to: &request, hasJSONBody: body != nil)
         if let body { request.httpBody = try JSONEncoder().encode(AnyEncodable(body)) }
-        let (data, response) = try await sendWithRenewal(request)
-        guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+        let (data, http) = try await sendWithRenewal(request)
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 401 {
                 // A delayed response must never revoke a newer Keychain session.
@@ -90,17 +96,19 @@ final class APIClient: @unchecked Sendable {
         NotificationCenter.default.post(name: .finflowFinanceChanged, object: nil)
     }
 
-    private func sendWithRenewal(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        let result = try await session.data(for: request)
-        guard let http = result.1 as? HTTPURLResponse, http.statusCode == 401,
-              !["/auth/login", "/auth/register", "/auth/refresh", "/auth/logout"].contains(request.url?.path ?? "") else { return result }
+    private func sendWithRenewal(_ request: URLRequest, limit: Int = HTTPBodyLimit.json) async throws -> (Data, HTTPURLResponse) {
+        let result = try await session.boundedData(for: request, limit: limit)
+        guard result.1.statusCode == 401, !publicAuthPaths.contains(request.url?.path ?? "") else { return result }
         let sentToken = request.value(forHTTPHeaderField: "Authorization").map { String($0.dropFirst("Bearer ".count)) }
+        // Only session restoration can recover with a refresh token and no bearer.
+        guard sentToken != nil || (request.url?.path == "/auth/me" && request.httpMethod == "GET") else { return result }
         do {
-            if try await SessionRenewal.shared.renew(failedToken: sentToken) {
+            if let renewed = try await SessionRenewal.shared.renew(failedToken: sentToken) {
+                try Task.checkCancellation()
                 var replay = request
-                applyHeaders(to: &replay, hasJSONBody: replay.httpBody != nil)
-                let renewedResult = try await session.data(for: replay)
-                if (renewedResult.1 as? HTTPURLResponse)?.statusCode == 401 {
+                replay.setValue("Bearer " + renewed, forHTTPHeaderField: "Authorization")
+                let renewedResult = try await session.boundedData(for: replay, limit: limit)
+                if renewedResult.1.statusCode == 401 {
                     invalidateOnlyTokenUsed(by: replay)
                     throw APIError.unauthorized
                 }
@@ -129,21 +137,17 @@ final class APIClient: @unchecked Sendable {
         if hasJSONBody { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         // Public login/registration must not carry a stale bearer token.
         // A previous authenticated session must not be revoked by a failed login.
-        guard !["/auth/login", "/auth/register", "/auth/refresh", "/auth/logout"].contains(request.url?.path ?? "") else { return }
+        guard !publicAuthPaths.contains(request.url?.path ?? "") else { return }
         if let token = TokenStore.shared.read("token"), !token.isEmpty {
             request.setValue("Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         }
     }
 
     func download(_ path: String, query: [String: String] = [:]) async throws -> Data {
-        guard var components = URLComponents(string: baseURL + path) else { throw APIError.invalidURL }
-        components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = components.url else { throw APIError.invalidURL }
-        var request = URLRequest(url: url)
+        var request = try URLRequest(url: apiURL(path, query: query))
         applyHeaders(to: &request, hasJSONBody: false)
         request.setValue("*/*", forHTTPHeaderField: "Accept")
-        let (data, response) = try await sendWithRenewal(request)
-        guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+        let (data, http) = try await sendWithRenewal(request, limit: HTTPBodyLimit.report)
         if http.statusCode == 401 {
             invalidateOnlyTokenUsed(by: request)
             throw APIError.unauthorized
@@ -187,38 +191,44 @@ private struct AnyEncodable: Encodable {
     func encode(to encoder: Encoder) throws { try encodeValue(encoder) }
 }
 
-/// One in-flight renewal per process; raw credentials remain in Keychain.
+/// Requests made with the same token share one renewal. Each retry receives that exact replacement.
 actor SessionRenewal {
     static let shared = SessionRenewal()
-    private var pending: Task<Bool, Error>?
+    private let session: URLSession
+    private var pending: [String?: Task<String?, Error>] = [:]
 
-    func renew(failedToken: String?) async throws -> Bool {
-        let current = TokenStore.shared.read("token")
-        if current != failedToken { return sameOwner(current, failedToken) }
-        if let pending { return try await pending.value }
-        let work = Task<Bool, Error> {
-            let refresh = TokenStore.shared.read("refreshToken").flatMap { $0.isEmpty ? nil : $0 }
-            guard current != nil || refresh != nil else { return false }
+    init(session: URLSession? = nil) {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 25
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        self.session = session ?? URLSession(configuration: config)
+    }
+
+    func renew(failedToken: String?) async throws -> String? {
+        let (current, refresh) = TokenStore.shared.renewalCredentials()
+        if current != failedToken { return sameOwner(current, failedToken) ? current : nil }
+        if let work = pending[failedToken] { return try await work.value }
+        let work = Task<String?, Error> {
+            guard current != nil || refresh != nil else { return nil }
             let path = refresh == nil ? "/auth/session" : "/auth/refresh"
-            var request = URLRequest(url: URL(string: APIClient.shared.baseURL + path)!)
-            request.httpMethod = "POST"; request.timeoutInterval = 20
+            var request = try URLRequest(url: APIClient.shared.apiURL(path))
+            request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if let refresh { request.httpBody = try JSONEncoder().encode(["refreshToken": refresh]) }
             else {
                 if let current { request.setValue("Bearer " + current, forHTTPHeaderField: "Authorization") }
                 request.httpBody = Data("{}".utf8)
             }
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 25
-            let (data, response) = try await URLSession(configuration: config).data(for: request)
-            guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+            let (data, http) = try await session.boundedData(for: request, limit: HTTPBodyLimit.small)
             if http.statusCode == 401 || http.statusCode == 403 { throw APIError.unauthorized }
             guard (200..<300).contains(http.statusCode) else { throw APIError.server("No pudimos renovar la sesión. Revisa tu conexión.") }
             let tokens = try JSONDecoder().decode(AuthResponse.self, from: data)
-            return TokenStore.shared.replaceCredentials(tokens, ifTokenMatches: current)
+            return TokenStore.shared.replaceCredentials(tokens, ifTokenMatches: current) ? tokens.token : nil
         }
-        pending = work
-        defer { pending = nil }
+        pending[failedToken] = work
+        defer { pending.removeValue(forKey: failedToken) }
         return try await work.value
     }
 
@@ -232,6 +242,6 @@ actor SessionRenewal {
             return object["sub"] as? String
         }
         guard let firstSubject = subject(first), let secondSubject = subject(second) else { return false }
-        return firstSubject == secondSubject
+        return !firstSubject.isEmpty && firstSubject == secondSubject
     }
 }

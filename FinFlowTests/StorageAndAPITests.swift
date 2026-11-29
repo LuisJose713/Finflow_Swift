@@ -3,6 +3,52 @@ import UIKit
 @testable import FinFlow
 
 final class StorageAndAPITests: XCTestCase {
+    func testStreamingLimitAcceptsExactSizeAndRejectsExcessWithOrWithoutLength() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SmallResponseProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        func request(_ path: String) -> URLRequest { URLRequest(url: URL(string: "https://finflow.example/" + path)!) }
+        let (data, _) = try await session.boundedData(for: request("exact"), limit: 8)
+        XCTAssertEqual(data.count, 8)
+        for path in ["chunked", "declared"] {
+            do {
+                _ = try await session.boundedData(for: request(path), limit: 8)
+                XCTFail("Expected the transfer to exceed the limit")
+            } catch HTTPTransferError.tooLarge {}
+        }
+    }
+
+    func testOnlyOriginalHTTPSOriginCanReceiveRedirectedRequests() throws {
+        let origin = URL(string: "https://finflow.example")
+        XCTAssertTrue(sameHTTPSOrigin(URL(string: "https://finflow.example:443/next"), as: origin))
+        for value in ["http://finflow.example", "https://otro.example", "https://finflow.example:8443",
+                      "https://user@finflow.example"] {
+            XCTAssertFalse(sameHTTPSOrigin(URL(string: value), as: origin))
+        }
+        XCTAssertThrowsError(try APIClient.shared.apiURL("//otro.example"))
+        XCTAssertThrowsError(try APIClient.shared.apiURL("@otro.example"))
+    }
+
+    @MainActor func testReceiptIsDownsampledAndOversizedFilesAreRejected() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 300), format: format)
+        try renderer.jpegData(withCompressionQuality: 0.8) { _ in }.write(to: url)
+        let thumbnail = try ReceiptReading.thumbnail(at: url)
+        XCTAssertEqual(thumbnail.width, 2048)
+        XCTAssertEqual(thumbnail.height, 256)
+        let file = try FileHandle(forWritingTo: url)
+        try file.truncate(atOffset: 10 * 1024 * 1024 + 1)
+        try file.close()
+        XCTAssertThrowsError(try ReceiptReading.thumbnail(at: url)) { error in
+            guard case ReceiptReading.ReadError.tooLarge = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertNil(ReceiptTextParser.parse(Array(repeating: "Tienda", count: 513)))
+    }
+
     func testReceiptUsesAmountDueAndKeepsCents() {
         let draft = ReceiptTextParser.parse([
             "TIENDA", "TOTAL A PAGAR: COP 50.500,13", "TOTAL ARTÍCULOS 4",
@@ -129,4 +175,19 @@ final class StorageAndAPITests: XCTestCase {
         let response: AdvisorResponse = try await client.request("/ai/chat", method: "POST", body: AdvisorRequest(mensaje: "Consulta de prueba"))
         XCTAssertFalse(response.respuesta.isEmpty)
     }
+}
+
+private final class SmallResponseProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let headers = url.lastPathComponent == "declared" ? ["Content-Length": "9"] : [:]
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 1, count: 4))
+        client?.urlProtocol(self, didLoad: Data(repeating: 2, count: url.lastPathComponent == "exact" ? 4 : 5))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

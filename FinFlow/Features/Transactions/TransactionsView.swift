@@ -1,5 +1,8 @@
 import SwiftUI
 import PhotosUI
+import CoreTransferable
+import ImageIO
+import UniformTypeIdentifiers
 import Vision
 
 struct TransactionsView: View {
@@ -82,9 +85,13 @@ struct TransactionsView: View {
                             .listRowBackground(Color.clear)
                     } else {
                         ForEach(filtered) { tx in
-                            TransactionRow(transaction: tx)
+                            Button { editingTransaction = tx } label: {
+                                TransactionRow(transaction: tx).contentShape(Rectangle())
+                            }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("transactions.edit.\(tx.id)")
                                 .listRowBackground(FinFlowTheme.surface)
-                                .swipeActions {
+                                .swipeActions(allowsFullSwipe: false) {
                                     Button("Editar", systemImage: "pencil") { editingTransaction = tx }.tint(FinFlowTheme.accent)
                                     Button(role: .destructive) { deletingTransaction = tx } label: { Label("Eliminar", systemImage: "trash") }
                                 }
@@ -113,8 +120,8 @@ struct TransactionsView: View {
                 Task { await load() }
             }
             .refreshable { await load() }
-            .onChange(of: receiptPhoto) { _, selected in
-                if let selected { Task { await readReceipt(selected) } }
+            .task(id: receiptPhoto) {
+                if let receiptPhoto { await readReceipt(receiptPhoto) }
             }
             .sheet(isPresented: $showingCreate, onDismiss: {
                 assistantDraft = nil
@@ -179,15 +186,11 @@ struct TransactionsView: View {
             isReadingReceipt = false
         }
         do {
-            guard let bytes = try await selection.loadTransferable(type: Data.self),
-                  !bytes.isEmpty, bytes.count <= 10 * 1024 * 1024 else {
-                error = "La imagen está vacía o supera 10 MB."
-                return
+            guard let receipt = try await selection.loadTransferable(type: ReceiptReading.self) else {
+                throw ReceiptReading.ReadError.invalid
             }
-            let recognized = try await Task.detached(priority: .userInitiated) {
-                try ReceiptReading.parse(bytes)
-            }.value
-            guard isVisible, session.isAuthenticated, session.user?.id == userID,
+            let recognized = receipt.draft
+            guard !Task.isCancelled, isVisible, session.isAuthenticated, session.user?.id == userID,
                   !showingCreate else { return }
             assistantDraft = AssistantTransactionDraft(
                 type: "expense", title: recognized.title, amount: recognized.amount
@@ -199,8 +202,9 @@ struct TransactionsView: View {
                 : nil
             showingCreate = true
         } catch {
-            guard isVisible, session.isAuthenticated, session.user?.id == userID else { return }
-            self.error = "No pudimos reconocer la factura. Prueba con una foto nítida o registra el gasto manualmente."
+            guard !Task.isCancelled, isVisible, session.isAuthenticated, session.user?.id == userID else { return }
+            self.error = (error as? ReceiptReading.ReadError)?.errorDescription
+                ?? "No pudimos reconocer la factura. Prueba con una foto nítida o registra el gasto manualmente."
         }
     }
 
@@ -396,29 +400,70 @@ struct CreateTransactionView: View {
 
 
 /// Offline OCR for a selected receipt image. Heuristics never authorize a write.
-private enum ReceiptReading {
-    static func parse(_ imageData: Data) throws -> ReceiptTextParser.Draft {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["es-ES", "en-US"]
-        request.usesLanguageCorrection = true
-        try VNImageRequestHandler(data: imageData, options: [:]).perform([request])
-        let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-        guard let draft = ReceiptTextParser.parse(lines) else {
-            throw NSError(domain: "FinFlowReceipt", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "No encontramos texto"])
+struct ReceiptReading: Transferable {
+    let draft: ReceiptTextParser.Draft
+
+    enum ReadError: LocalizedError {
+        case tooLarge, invalid
+        var errorDescription: String? {
+            switch self {
+            case .tooLarge: return "La factura es demasiado grande. Elige una foto de hasta 10 MiB o recórtala."
+            case .invalid: return "No pudimos leer la factura. Elige una foto nítida."
+            }
         }
-        return draft
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            // The picker owns this file. Complete all reads before this closure returns.
+            try Task.checkCancellation()
+            let image = try thumbnail(at: received.file)
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["es-ES", "en-US"]
+            request.usesLanguageCorrection = true
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            try Task.checkCancellation()
+            let observations = request.results ?? []
+            guard observations.count <= ReceiptTextParser.maxLines,
+                  let draft = ReceiptTextParser.parse(observations.compactMap { $0.topCandidates(1).first?.string })
+            else { throw ReadError.invalid }
+            return ReceiptReading(draft: draft)
+        }
+    }
+
+    static func thumbnail(at url: URL) throws -> CGImage {
+        let file = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard file.isRegularFile == true, let size = file.fileSize, size > 0 else { throw ReadError.invalid }
+        guard size <= 10 * 1024 * 1024 else { throw ReadError.tooLarge }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = CGImageSourceGetType(source), UTType(type as String)?.conforms(to: .image) == true,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else {
+            throw ReadError.invalid
+        }
+        guard width <= 32_768, height <= 32_768, width <= 100_000_000 / height else { throw ReadError.tooLarge }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048, kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw ReadError.invalid
+        }
+        return image
     }
 }
 
 enum ReceiptTextParser {
+    static let maxLines = 512
     struct Draft: Sendable {
         let title: String
         let amount: Double?
     }
 
     static func parse(_ recognizedLines: [String]) -> Draft? {
+        guard recognizedLines.count <= maxLines, recognizedLines.allSatisfy({ $0.utf8.count <= 1024 }) else { return nil }
         let lines = recognizedLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else { return nil }
